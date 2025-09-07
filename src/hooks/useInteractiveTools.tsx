@@ -21,6 +21,7 @@ import {
   ModificationPipeline,
 } from '../components/modifiers/pipeline';
 import { DB, DBSchema, IndexedDBWrapper } from '../utils/db';
+import { sendCommand } from '../utils/tcodeService';
 
 const canvas = document.createElement('canvas');
 canvas.width = 1280;
@@ -70,6 +71,26 @@ export interface ScriptPipeline {
   apply(pipe: ScriptPipe): Promise<ScriptPipe> | ScriptPipe;
   readonly name: string;
 }
+
+export type TCodeAxis = {
+  enabled: boolean;
+  min: number;
+  max: number;
+  random: string;
+};
+
+export type TCodeSettings = {
+  sync: number;
+  axes: {
+    L0: TCodeAxis;
+    L1: TCodeAxis;
+    L2: TCodeAxis;
+    R0: TCodeAxis;
+    R1: TCodeAxis;
+    R2: TCodeAxis;
+  };
+};
+
 export type InteractiveContext = {
   scene: SceneDataFragment;
   currentPaths: ScenePaths;
@@ -107,6 +128,10 @@ export type InteractiveContext = {
   updateScript: (script?: Funscript | null) => Promise<ScenePaths | undefined>;
   updateModifiers: (modifiers: AnyModifierDef[]) => void;
   readonly pipelines: ScriptPipeline[];
+  isTCodeConnected: boolean;
+  tcodeSettings: TCodeSettings;
+  setTCodeSettings: (settings: TCodeSettings) => void;
+  tcodeDeviceAddress: string;
 };
 const InteractiveToolsContext = React.createContext<InteractiveContext>(
   {} as InteractiveContext,
@@ -114,6 +139,7 @@ const InteractiveToolsContext = React.createContext<InteractiveContext>(
 
 type Props = React.PropsWithChildren<{
   scene: SceneDataFragment;
+  isTCodeConnected: boolean;
 }>;
 type ScenePaths = {
   blobUrl?: string | null;
@@ -130,7 +156,11 @@ export async function resolveScriptPipeline(
   );
 }
 
-export const InteractiveToolsProvider = ({ scene, children }: Props) => {
+export const InteractiveToolsProvider = ({
+  scene,
+  children,
+  isTCodeConnected,
+}: Props) => {
   const [entries, setEntries] = useState<Script[]>([]);
   const { interactive } = hooks.useInteractive();
   const interactiveRef = useRef(interactive);
@@ -144,6 +174,9 @@ export const InteractiveToolsProvider = ({ scene, children }: Props) => {
   ivdbConfig.current.ivdb = isIvdbScene(scene);
 
   const handyKey = stashConfig?.configuration?.interface?.handyKey;
+  const tcodeDeviceAddress =
+    stashConfig?.configuration?.plugins?.StashInteractiveTools
+      ?.tcode_device_address || '';
 
   const [currentPaths, setCurrentPaths] = useState<ScenePaths>({
     blobUrl: scene.paths.funscript || '',
@@ -153,9 +186,203 @@ export const InteractiveToolsProvider = ({ scene, children }: Props) => {
   const client = useApolloClient();
 
   const hasInitialized = useRef(false);
+  const hasInitializedAxes = useRef(false);
   const [pipelines, setPipelines] = useState<ScriptPipeline[]>(() => [
     new ModificationPipeline(),
   ]);
+
+  const [findScripts, { data }] = useRunPluginOperationMutation<{ 
+    scripts: Script[];
+  }>();
+
+  const [tcodeSettings, setTCodeSettings] = useState<TCodeSettings>({
+    sync: 0,
+    axes: {
+      L0: { enabled: true, min: 0, max: 9999, random: '' },
+      L1: { enabled: false, min: 0, max: 9999, random: '' },
+      L2: { enabled: false, min: 0, max: 9999, random: '' },
+      R0: { enabled: false, min: 0, max: 9999, random: '' },
+      R1: { enabled: false, min: 0, max: 9999, random: '' },
+      R2: { enabled: false, min: 0, max: 9999, random: '' },
+    },
+  });
+
+    useEffect(() => {
+    console.log('[T-Code Debug] Main useEffect triggered.');
+    if (!isTCodeConnected) {
+      console.log('[T-Code Debug] T-Code not connected, exiting.');
+      return;
+    }
+    if (entries.length === 0) {
+      console.log('[T-Code Debug] No entries, exiting.');
+      return;
+    }
+
+    let intervalId: NodeJS.Timeout | null = null;
+    const player = document.querySelector('video');
+    console.log('[T-Code Debug] Player element:', player);
+
+    const actionIndexes: { [key: string]: number } = {};
+    Object.keys(tcodeSettings.axes).forEach((axis) => {
+      actionIndexes[axis] = 0;
+    });
+    console.log('[T-Code Debug] Initialized actionIndexes:', actionIndexes);
+
+    const resetIndexes = () => {
+      console.log('[T-Code Debug] Resetting indexes due to seek.');
+      Object.keys(actionIndexes).forEach((axis) => {
+        actionIndexes[axis] = 0;
+      });
+    };
+
+    const loadAndRun = async () => {
+      console.log(
+        `[T-Code Debug] loadAndRun started. Processing ${entries.length} entries.`, 
+      );
+      const funscripts: { [key: string]: Funscript } = {};
+      const scriptsToUse = entries;
+
+      const axisSuffixMap: { [key: string]: string } = {
+        L1: '.sway',
+        L2: '.surge',
+        R0: '.twist',
+        R1: '.roll',
+        R2: '.pitch',
+      };
+      const axisSuffixes = Object.values(axisSuffixMap);
+
+      let l0Script = scriptsToUse.find(
+        (script) =>
+          script.path.endsWith('.funscript') &&
+          !axisSuffixes.some((suffix) =>
+            script.path.endsWith(suffix + '.funscript'),
+          ),
+      );
+      if (!l0Script && scriptsToUse.length === 1) l0Script = scriptsToUse[0];
+      console.log('[T-Code Debug] L0 script found:', l0Script);
+
+      if (l0Script) {
+        try {
+          console.log(`[T-Code Debug] Fetching L0 script from: ${l0Script.path}`);
+          funscripts.L0 = await getScript(l0Script.path);
+          console.log('[T-Code Debug] L0 script loaded successfully.');
+        } catch (e) {
+          console.error('[T-Code Debug] Error fetching L0 script:', e);
+        }
+      }
+
+      for (const [axis, suffix] of Object.entries(axisSuffixMap)) {
+        const chosenScript = scriptsToUse.find((script) =>
+          script.path.endsWith(suffix + '.funscript'),
+        );
+        if (chosenScript) {
+          console.log(`[T-Code Debug] Found ${axis} script:`, chosenScript);
+          try {
+            console.log(
+              `[T-Code Debug] Fetching ${axis} script from: ${chosenScript.path}`,
+            );
+            funscripts[axis] = await getScript(chosenScript.path);
+            console.log(`[T-Code Debug] ${axis} script loaded successfully.`);
+          } catch (e) {
+            console.error(`[T-Code Debug] Error fetching ${axis} script:`, e);
+          }
+        }
+      }
+
+      if (!hasInitializedAxes.current && Object.keys(funscripts).length > 0) {
+        hasInitializedAxes.current = true;
+        setTCodeSettings((currentSettings) => {
+          const newAxes = { ...currentSettings.axes };
+          let changed = false;
+          Object.keys(newAxes).forEach((axis) => {
+            const axisKey = axis as keyof typeof newAxes;
+            // Enable axis if script exists and it's not already enabled
+            if (funscripts[axisKey] && !newAxes[axisKey].enabled) {
+              console.log(
+                `[T-Code Debug] Enabling axis ${axisKey} as script is present.`,
+              );
+              newAxes[axisKey] = { ...newAxes[axisKey], enabled: true };
+              changed = true;
+            }
+          });
+
+          if (changed) {
+            return { ...currentSettings, axes: newAxes };
+          }
+          return currentSettings;
+        });
+      }
+
+      console.log('[T-Code Debug] Final loaded funscripts:', funscripts);
+      if (Object.keys(funscripts).length === 0) {
+        console.log(
+          '[T-Code Debug] No funscripts loaded, aborting interval setup.',
+        );
+        return;
+      }
+
+      if (player) {
+        console.log('[T-Code Debug] Adding seeking event listener.');
+        player.addEventListener('seeking', resetIndexes);
+      }
+
+      console.log('[T-Code Debug] Starting setInterval loop.');
+      intervalId = setInterval(() => {
+        if (player && !player.paused) {
+          const currentTime = 
+            Math.floor(player.currentTime * 1000) + tcodeSettings.sync;
+          // console.log(`[T-Code Debug] Current time: ${currentTime}`); // This might be too noisy
+
+          Object.keys(tcodeSettings.axes).forEach((axis) => {
+            const axisSettings = 
+              tcodeSettings.axes[axis as keyof typeof tcodeSettings.axes];
+            const script = funscripts[axis];
+            if (axisSettings.enabled && script?.actions?.length) {
+              let actionIndex = actionIndexes[axis] ?? 0;
+              if (script.actions[actionIndex].at < currentTime) {
+                for (let i = actionIndex; i < script.actions.length; i++) {
+                  if (script.actions[i].at > currentTime) {
+                    const currentAction = script.actions[i];
+                    const pos = Math.floor(
+                      (currentAction.pos / 100) *
+                        (axisSettings.max - axisSettings.min) +
+                        axisSettings.min,
+                    );
+                    const command = `${axis}${pos
+                      .toString()
+                      .padStart(2, '0')}I${
+                      currentAction.at - currentTime
+                    }
+`;
+                    console.log(
+                      `[T-Code Debug] Sending command: ${command.trim()}`,
+                    );
+                    sendCommand(command);
+                    actionIndexes[axis] = i;
+                    break;
+                  }
+                }
+              }
+            }
+          });
+        }
+      }, 10);
+    };
+
+    loadAndRun();
+
+    return () => {
+      console.log('[T-Code Debug] Cleanup function called.');
+      if (intervalId) {
+        console.log('[T-Code Debug] Clearing interval.');
+        clearInterval(intervalId);
+      }
+      if (player) {
+        console.log('[T-Code Debug] Removing seeking event listener.');
+        player.removeEventListener('seeking', resetIndexes);
+      }
+    };
+  }, [isTCodeConnected, tcodeSettings, entries]);
 
   const getPipeline = useCallback(
     <T extends ScriptPipeline = ScriptPipeline>(name: string) => {
@@ -169,10 +396,6 @@ export const InteractiveToolsProvider = ({ scene, children }: Props) => {
     src: scene.paths.funscript,
     heatMap: scene.paths.interactive_heatmap,
   });
-
-  const [findScripts, { data }] = useRunPluginOperationMutation<{
-    scripts: Script[];
-  }>();
 
   const runScriptPipeline = useCallback(
     async (script: Funscript | null, updatedUrl?: string) => {
@@ -289,20 +512,23 @@ export const InteractiveToolsProvider = ({ scene, children }: Props) => {
   }, [scene, updateScript]);
 
   const id = scene.id;
+
   useEffect(() => {
-    unmodifiedScript.current = undefined;
+    // This effect triggers the plugin to find all available funscripts for the scene.
+    // The result is placed in the `data` variable, which another useEffect hook
+    // then uses to populate the `entries` state.
     findScripts({
       variables: {
         plugin_id: 'StashInteractiveTools',
         args: {
           mode: 'init',
-          scene_id: id,
+          scene_id: scene.id,
           origin: window.location.origin,
           handy_token: handyKey,
         },
       },
-    }).catch(console.error);
-  }, [findScripts, id, handyKey]);
+    });
+  }, [scene.id, handyKey, findScripts]);
 
   useEffect(() => {
     const scripts = data?.runPluginOperation?.scripts ?? [];
@@ -420,6 +646,10 @@ export const InteractiveToolsProvider = ({ scene, children }: Props) => {
       getPipeline,
       updateScript,
       updateModifiers,
+      isTCodeConnected,
+      tcodeSettings,
+      setTCodeSettings,
+      tcodeDeviceAddress,
     }),
     [
       entries,
@@ -436,6 +666,10 @@ export const InteractiveToolsProvider = ({ scene, children }: Props) => {
       updateModifiers,
       savePresetInternal,
       presets,
+      isTCodeConnected,
+      tcodeSettings,
+      setTCodeSettings,
+      tcodeDeviceAddress,
     ],
   );
   return (

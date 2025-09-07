@@ -40,6 +40,7 @@ class Config:
     TAG_NAME: str = '[SIT: Multi-Script]'
     NAMING_CONVENTION: str = ''
     HANDY_TOKEN: str = ''
+    TCODE_DEVICE_ADDRESS: str = ''
     PAYLOAD_FILE = os.path.join(os.path.dirname(os.path.realpath(__file__)),
                                 'payload.json')
 
@@ -100,4 +101,5 @@ def get_config():
         tag_name = '[SIT: Multi-Script]'
     config.TAG_NAME = tag_name
     config.HANDY_TOKEN = config.FRAGMENT["args"].get("handy_token","")
+    config.TCODE_DEVICE_ADDRESS = c.get('tcode_device_address')
     return config
